@@ -1,0 +1,237 @@
+name: Build modded ps-patch-system
+
+# Builds illusionyy/ps-patch-system with our changes (on-console patch updater + custom icon)
+# whenever upstream publishes a new release marked "Latest" (pre-releases are ignored),
+# or when the files in mod/ change.
+on:
+  schedule:
+    - cron: "17 */6 * * *" # every 6 hours
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Rebuild even if a release for the current upstream Latest release already exists"
+        type: boolean
+        default: false
+  push:
+    paths:
+      - "mod/**"
+      - ".github/workflows/build.yml"
+
+concurrency:
+  group: build-modded
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: illusionyy/ps-patch-system
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      build: ${{ steps.decide.outputs.build }}
+      sha: ${{ steps.decide.outputs.sha }}
+      uptag: ${{ steps.decide.outputs.uptag }}
+      tag: ${{ steps.decide.outputs.tag }}
+    steps:
+      - name: Checkout this repository
+        uses: actions/checkout@v4
+
+      - name: Decide whether a build is needed
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          # `gh release view` without a tag returns the release GitHub marks as "Latest"
+          # (never a pre-release or a draft).
+          uptag="$(gh release view --repo "$UPSTREAM" --json tagName --jq .tagName)"
+          if [ -z "$uptag" ]; then echo "Could not read the upstream Latest release"; exit 1; fi
+          # Commit the release tag points to (the peeled line, if any, comes last).
+          sha="$(git ls-remote "https://github.com/${UPSTREAM}.git" "refs/tags/${uptag}^{}" "refs/tags/${uptag}" | tail -n1 | cut -f1)"
+          if [ -z "$sha" ]; then echo "Could not find the commit of upstream release $uptag"; exit 1; fi
+          modhash="$(cat mod/* | sha256sum | cut -c1-8)"
+          tag="upstream-${uptag}-mod-${modhash}"
+          echo "Upstream Latest release: $uptag (commit $sha)"
+          echo "uptag=$uptag" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 && [ "$FORCE" != "true" ]; then
+            echo "Release $tag already exists, nothing to do."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "New upstream Latest release (or a rebuild was forced) -> building $tag"
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Tell tools version
+        run: |
+          clang -v
+          cmake --version
+
+      - name: Set environment variables
+        run: |
+          echo "PS4_PAYLOAD_SDK=${{ runner.tool_cache }}/opt/ps4-payload-sdk" >> ${{ github.env }}
+          echo "PS5_PAYLOAD_SDK=${{ runner.tool_cache }}/opt/ps5-payload-sdk" >> ${{ github.env }}
+
+      - name: Install PS4 SDK
+        run: |
+          p="${{ env.PS4_PAYLOAD_SDK }}"
+          mkdir -p "$p"
+          curl -sL https://github.com/ps4-payload-dev/pacbrew/releases/latest/download/ps4-payload-dev.tar.gz | tar xz -C "$(realpath "$p/../../")"
+          ls $p
+
+      - name: Install PS5 SDK
+        run: |
+          p="${{ env.PS5_PAYLOAD_SDK }}"
+          mkdir -p "$p"
+          curl -sL https://github.com/ps5-payload-dev/pacbrew-repo/releases/latest/download/ps5-payload-dev.tar.gz | tar xz -C "$(realpath "$p/../../")"
+          ls $p
+
+      - name: Checkout update PS4 SDK
+        uses: actions/checkout@v4
+        with:
+          repository: ps4-payload-dev/sdk
+          path: sdk-ps4
+
+      - name: Install update PS4 SDK
+        working-directory: sdk-ps4
+        run: make "DESTDIR=${{ env.PS4_PAYLOAD_SDK }}" clean install -j "$(nproc)"
+
+      - name: Checkout update PS5 SDK
+        uses: actions/checkout@v4
+        with:
+          repository: ps5-payload-dev/sdk
+          path: sdk-ps5
+
+      - name: Install update PS5 SDK
+        working-directory: sdk-ps5
+        run: make "DESTDIR=${{ env.PS5_PAYLOAD_SDK }}" clean install -j "$(nproc)"
+
+      - name: Checkout this repository (mod files)
+        uses: actions/checkout@v4
+        with:
+          path: mod-repo
+
+      - name: Checkout upstream payload
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ needs.check.outputs.sha }}
+          path: src
+          lfs: true
+          submodules: recursive
+
+      - name: Apply our changes (updater patch + icon)
+        working-directory: src
+        run: |
+          if ! git apply --whitespace=nowarn ../mod-repo/mod/ps-patch-system-updater.patch; then
+            echo "::error::The updater patch no longer applies to upstream commit ${{ needs.check.outputs.sha }}. The patch has to be updated."
+            exit 1
+          fi
+          cp ../mod-repo/mod/icon0.png data/sce_sys/icon0.png
+          # Fail loudly if any Git LFS placeholder file is left (it would ship a broken icon or fonts).
+          if grep -rl "git-lfs.github.com/spec" data patch-web/assets 2>/dev/null; then
+            echo "::error::A Git LFS placeholder file was found instead of the real file."
+            exit 1
+          fi
+          file data/sce_sys/icon0.png
+
+      - name: Fix /usr/local permissions
+        run: sudo chown $USER:$USER /usr/local/lib /usr/local/include
+
+      - name: Cache Keystone
+        id: cache-keystone
+        uses: actions/cache@v4
+        with:
+          path: |
+            /usr/local/lib/libkeystone*
+            /usr/local/include/keystone
+          key: keystone-${{ runner.os }}-v1
+
+      - name: Cache Zydis
+        id: cache-zydis
+        uses: actions/cache@v4
+        with:
+          path: |
+            /usr/local/lib/libZydis*
+            /usr/local/lib/libZycore*
+            /usr/local/include/Zydis
+            /usr/local/include/Zycore
+          key: zydis-${{ runner.os }}-v1
+
+      - name: Setup shellcode build
+        working-directory: src/host
+        if: steps.cache-keystone.outputs.cache-hit != 'true' || steps.cache-zydis.outputs.cache-hit != 'true'
+        run: |
+          o="$PWD"
+          b="build"
+          if [ "${{ steps.cache-keystone.outputs.cache-hit }}" != "true" ]; then
+            cd "$o"
+            git clone https://github.com/imheresamir/keystone --depth 1
+            cd "$o/keystone"
+            cmake -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DLLVM_TARGETS_TO_BUILD="X86" -B $b
+            time cmake --build $b
+            sudo make -C $b install
+          fi
+          if [ "${{ steps.cache-zydis.outputs.cache-hit }}" != "true" ]; then
+            cd "$o"
+            git clone https://github.com/zyantific/zydis.git --depth 1 --recursive
+            cd "$o/zydis"
+            cmake -B $b
+            time cmake --build $b
+            sudo make -C $b install
+            cd "$o/zydis/dependencies/zycore"
+            cmake -B $b
+            time cmake --build $b
+            sudo make -C $b install
+          fi
+
+      - name: Build shellcode
+        working-directory: src
+        run: bash host/shellcode_build.sh
+
+      - name: Build PS5 payloads
+        working-directory: src
+        run: |
+          p="$PWD"
+          b="$p/build_ps5"
+          $PS5_PAYLOAD_SDK/bin/prospero-cmake -B "$b" -DCMAKE_VERBOSE_MAKEFILE=OFF --fresh
+          $PS5_PAYLOAD_SDK/bin/prospero-cmake --build "$b" -j "$(nproc)"
+
+      - name: Check the build contains our changes
+        working-directory: src
+        run: |
+          ls -la build_ps5/patch-bundle-loader/patch-bundle-loader-prospero.elf build_ps5/patch-bundle/patch-bundle-prospero.elf
+          grep -a -c "releases/latest/download/patch1.zip" build_ps5/patch-bundle/patch-bundle-prospero.elf
+          grep -a -q "releases/latest/download/patch1.zip" build_ps5/patch-bundle/patch-bundle-prospero.elf
+
+      - name: Publish release
+        working-directory: src
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+          SHA: ${{ needs.check.outputs.sha }}
+          UPTAG: ${{ needs.check.outputs.uptag }}
+        run: |
+          # GitHub turns spaces in asset names into dots, so the files are named with dashes.
+          mkdir -p out
+          cp build_ps5/patch-bundle-loader/patch-bundle-loader-prospero.elf out/Patch-Manager.elf
+          cp build_ps5/patch-bundle/patch-bundle-prospero.elf out/Patch-Manager-uncompressed.elf
+          gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$TAG" \
+            out/Patch-Manager.elf \
+            out/Patch-Manager-uncompressed.elf \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "${{ github.sha }}" \
+            --latest \
+            --title "Patch Manager (${UPTAG})" \
+            --notes "Built from upstream release ${UPTAG} (https://github.com/${UPSTREAM}/releases/tag/${UPTAG}, commit ${SHA}) with the on-console patch updater and the custom icon. Use Patch-Manager.elf; Patch-Manager-uncompressed.elf is the same payload without the compressed wrapper."
