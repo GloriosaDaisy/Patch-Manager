@@ -1,6 +1,6 @@
 name: Build modded ps-patch-system
 
-# Builds illusionyy/ps-patch-system with our changes (on-console patch updater + custom icon)
+# Builds illusionyy/ps-patch-system with our changes (built-in patch updater + custom icon)
 # whenever upstream publishes a new release marked "Latest" (pre-releases are ignored),
 # or when the files in mod/ change.
 on:
@@ -33,6 +33,7 @@ jobs:
       build: ${{ steps.decide.outputs.build }}
       sha: ${{ steps.decide.outputs.sha }}
       uptag: ${{ steps.decide.outputs.uptag }}
+      modhash: ${{ steps.decide.outputs.modhash }}
       tag: ${{ steps.decide.outputs.tag }}
     steps:
       - name: Checkout this repository
@@ -52,13 +53,17 @@ jobs:
           sha="$(git ls-remote "https://github.com/${UPSTREAM}.git" "refs/tags/${uptag}^{}" "refs/tags/${uptag}" | tail -n1 | cut -f1)"
           if [ -z "$sha" ]; then echo "Could not find the commit of upstream release $uptag"; exit 1; fi
           modhash="$(cat mod/* | sha256sum | cut -c1-8)"
-          tag="upstream-${uptag}-mod-${modhash}"
+          # The release is named after the upstream release only. The revision of our own files is
+          # stored in a hidden comment in the release notes, so editing mod/ still triggers a rebuild.
+          tag="$uptag"
           echo "Upstream Latest release: $uptag (commit $sha)"
           echo "uptag=$uptag" >> "$GITHUB_OUTPUT"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 && [ "$FORCE" != "true" ]; then
-            echo "Release $tag already exists, nothing to do."
+          echo "modhash=$modhash" >> "$GITHUB_OUTPUT"
+          body="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json body --jq .body 2>/dev/null || true)"
+          if echo "$body" | grep -q "mod:${modhash}" && [ "$FORCE" != "true" ]; then
+            echo "Release $tag is already built with the current mod files, nothing to do."
             echo "build=false" >> "$GITHUB_OUTPUT"
           else
             echo "New upstream Latest release (or a rebuild was forced) -> building $tag"
@@ -221,11 +226,13 @@ jobs:
           TAG: ${{ needs.check.outputs.tag }}
           SHA: ${{ needs.check.outputs.sha }}
           UPTAG: ${{ needs.check.outputs.uptag }}
+          MODHASH: ${{ needs.check.outputs.modhash }}
         run: |
           # GitHub turns spaces in asset names into dots, so the files are named with dashes.
           mkdir -p out
           cp build_ps5/patch-bundle-loader/patch-bundle-loader-prospero.elf out/Patch-Manager.elf
           cp build_ps5/patch-bundle/patch-bundle-prospero.elf out/Patch-Manager-uncompressed.elf
+          notes="$(printf 'Built from upstream release %s (https://github.com/%s/releases/tag/%s, commit %s) with the built-in patch updater and the custom icon. Use Patch-Manager.elf; Patch-Manager-uncompressed.elf is the same payload without the compressed wrapper.\n\n<!-- mod:%s -->' "$UPTAG" "$UPSTREAM" "$UPTAG" "$SHA" "$MODHASH")"
           gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
           gh release create "$TAG" \
             out/Patch-Manager.elf \
@@ -234,4 +241,4 @@ jobs:
             --target "${{ github.sha }}" \
             --latest \
             --title "Patch Manager (${UPTAG})" \
-            --notes "Built from upstream release ${UPTAG} (https://github.com/${UPSTREAM}/releases/tag/${UPTAG}, commit ${SHA}) with the on-console patch updater and the custom icon. Use Patch-Manager.elf; Patch-Manager-uncompressed.elf is the same payload without the compressed wrapper."
+            --notes "$notes"
